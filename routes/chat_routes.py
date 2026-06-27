@@ -38,6 +38,7 @@ from routes.chat_helpers import (
     run_post_response_tasks,
     clean_thinking_for_save,
     _enforce_chat_privileges,
+    _log_diagnostics,
 )
 from src.action_intents import classify_tool_intent as _classify_tool_intent
 from src.tool_policy import build_effective_tool_policy
@@ -392,6 +393,7 @@ def setup_chat_routes(
             return {"response": memory_response}
 
         # Build shared context (preset, preprocess, preface, compact)
+        context_build_start = time.perf_counter()
         ctx = await build_chat_context(
             sess, request, chat_handler, chat_processor,
             message=message,
@@ -403,6 +405,8 @@ def setup_chat_routes(
             webhook_manager=webhook_manager,
             allow_tool_preprocessing=allow_tool_preprocessing,
         )
+        logger.info("CHAT_TIMING build_chat_context=%.3fms", (time.perf_counter() - context_build_start) * 1000)
+        _log_diagnostics(ctx.diagnostics)
 
         # Research injection
         research_blocked_by_policy = (
@@ -422,6 +426,13 @@ def setup_chat_routes(
             except Exception as e:
                 logger.error(f"Research failed: {e}")
 
+        logger.info("CHAT_TIMING pre_llm_request=%.3fms", (time.perf_counter() - context_build_start) * 1000)
+        prompt_messages = []
+        for msg in ctx.messages:
+            prompt_messages.append(f"[{msg.get('role', 'unknown').upper()}]\n{msg.get('content', '')}")
+        logger.info("FINAL PROMPT:\n%s", "\n\n".join(prompt_messages))
+        logger.info("LLM REQUEST SENT")
+        llm_call_start = time.perf_counter()
         reply = await llm_call_async(
             sess.endpoint_url,
             sess.model,
@@ -432,6 +443,10 @@ def setup_chat_routes(
             prompt_type=preset_id,
             session_id=session,
         )
+        llm_call_ms = (time.perf_counter() - llm_call_start) * 1000
+        logger.info("CHAT_TIMING llm_call_async=%.3fms", llm_call_ms)
+        logger.info("CHAT_TIMING total_request=%.3fms", (time.perf_counter() - context_build_start) * 1000)
+        _log_diagnostics(ctx.diagnostics, prefix="CHAT_DIAGNOSTICS_SYNC")
         _clean_reply, _clean_md = clean_thinking_for_save(reply, {"model": sess.model})
         sess.add_message(ChatMessage("assistant", _clean_reply, metadata=_clean_md))
 
@@ -659,6 +674,7 @@ def setup_chat_routes(
         allow_tool_preprocessing = not pre_context_tool_policy.block_all_tool_calls
 
         # Build shared context (stream path uses enhanced_message for context preface)
+        context_build_start = time.perf_counter()
         ctx = await build_chat_context(
             sess, request, chat_handler, chat_processor,
             message=message,
@@ -680,6 +696,8 @@ def setup_chat_routes(
             agent_mode=(chat_mode == "agent"),
             allow_tool_preprocessing=allow_tool_preprocessing,
         )
+        logger.info("CHAT_TIMING build_chat_context=%.3fms", (time.perf_counter() - context_build_start) * 1000)
+        _log_diagnostics(ctx.diagnostics)
 
         _research_flags = {"do": do_research}  # Mutable container for generator scope
 
@@ -1121,6 +1139,10 @@ def setup_chat_routes(
                 # ── Chat mode: call stream_llm directly, NO tools, NO document access ──
                 try:
                     _chat_candidates = [(sess.endpoint_url, sess.model, sess.headers)] + _fallback_candidates
+                    logger.info("CHAT_TIMING pre_llm_request=%.3fms", (time.perf_counter() - context_build_start) * 1000)
+                    logger.info("LLM REQUEST SENT")
+                    _stream_start = time.perf_counter()
+                    _first_stream_chunk_time = None
                     async for chunk in stream_llm_with_fallback(
                         _chat_candidates,
                         messages,
@@ -1135,6 +1157,12 @@ def setup_chat_routes(
                         tools=None,
                         session_id=session,
                     ):
+                        if _first_stream_chunk_time is None and chunk and chunk.strip() != "data: [DONE]":
+                            _first_stream_chunk_time = time.perf_counter()
+                            logger.info(
+                                "CHAT_TIMING first_streamed_token=%.3fms",
+                                (_first_stream_chunk_time - _stream_start) * 1000,
+                            )
                         if chunk.startswith("data: ") and not chunk.startswith("data: [DONE]"):
                             try:
                                 data = json.loads(chunk[6:])
@@ -1226,6 +1254,8 @@ def setup_chat_routes(
                                     allow_background_extraction=not tool_policy.block_all_tool_calls,
                                 )
                             _stream_set(session, status="done")
+                            logger.info("CHAT_TIMING total_request=%.3fms", (time.perf_counter() - context_build_start) * 1000)
+                            _log_diagnostics(ctx.diagnostics, prefix="CHAT_DIAGNOSTICS_STREAM")
                             yield chunk
                 except (asyncio.CancelledError, GeneratorExit):
                     if full_response:

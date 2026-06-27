@@ -86,6 +86,40 @@ class SearchConfig(BaseSettings):
     serpapi_key: Optional[str] = Field(default=None, description="SerpAPI key if used")
     google_api_key: Optional[str] = Field(default=None, description="Google API key if used")
     google_cx: Optional[str] = Field(default=None, description="Google Custom Search Engine ID if used")
+
+    # Stop-word list for entity extraction and search filtering. Can be overridden
+    # via environment variables using the SEARCH_STOP_WORDS__* pydantic env convention.
+    stop_words: List[str] = Field(
+        default=[
+            "a",
+            "an",
+            "the",
+            "to",
+            "for",
+            "of",
+            "is",
+            "are",
+            "this",
+            "that",
+            "it",
+            "and",
+            "or",
+            "with",
+            "from",
+            "your",
+            "my",
+            "our",
+            "was",
+            "were",
+            "in",
+            "on",
+            "at",
+            "by",
+            "be",
+            "been",
+        ],
+        description="Stop words to ignore during entity extraction and repository search",
+    )
     
     model_config = SettingsConfigDict(env_prefix="SEARCH_")
 

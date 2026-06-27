@@ -39,6 +39,7 @@ load_dotenv(encoding="utf-8-sig")
 import asyncio
 import logging
 import secrets
+import time
 from datetime import datetime, timezone
 from typing import Dict
 
@@ -103,6 +104,51 @@ except Exception as e:
 
 logger = logging.getLogger(__name__)
 
+from src.workspace import WorkspaceManager
+from src.codebase import CodebaseManager
+
+
+@asynccontextmanager
+async def _app_lifespan(app: FastAPI):
+    startup_started = time.perf_counter()
+
+    if getattr(app.state, "workspace_manager", None) is None:
+        app.state.workspace_manager = WorkspaceManager()
+        logger.info("STARTUP_TIMING workspace_manager_init=%.3fms", (time.perf_counter() - startup_started) * 1000)
+
+    if getattr(app.state, "codebase_manager", None) is None:
+        app.state.codebase_manager = CodebaseManager(workspace_manager=app.state.workspace_manager)
+        logger.info("STARTUP_TIMING codebase_manager_init=%.3fms", (time.perf_counter() - startup_started) * 1000)
+
+    try:
+        workspace_start = time.perf_counter()
+        app.state.workspace_manager.open_workspace(BASE_DIR)
+        logger.info("STARTUP_TIMING workspace_activation=%.3fms", (time.perf_counter() - workspace_start) * 1000)
+    except Exception as exc:  # pragma: no cover - startup bootstrap should be fault-tolerant
+        logger.warning("Failed to initialize workspace manager: %s", exc)
+
+    async def _background_repository_indexing() -> None:
+        index_start = time.perf_counter()
+        logger.info("STARTUP_TIMING repository_indexing_start=%.3fms", (time.perf_counter() - startup_started) * 1000)
+        try:
+            if getattr(app.state, "codebase_manager", None) is not None:
+                app.state.codebase_manager.index_repository(BASE_DIR)
+            logger.info("STARTUP_TIMING repository_indexing_complete=%.3fms", (time.perf_counter() - index_start) * 1000)
+        except Exception as exc:
+            logger.warning("Failed to index repository in background task: %s", exc)
+
+    app.state.background_index_task = asyncio.create_task(_background_repository_indexing())
+    logger.info("STARTUP_TIMING fastapi_startup_complete=%.3fms", (time.perf_counter() - startup_started) * 1000)
+    yield
+
+    if getattr(app.state, "background_index_task", None) is not None:
+        app.state.background_index_task.cancel()
+        try:
+            await app.state.background_index_task
+        except asyncio.CancelledError:
+            pass
+
+
 # ========= APP =========
 # Lifespan is defined below (after all helpers it references are in scope)
 # and passed to FastAPI so we can use the modern context-manager lifecycle
@@ -111,7 +157,12 @@ app = FastAPI(
     title="AI Chat Application",
     description="Comprehensive AI chat with memory, research, and multi-modal capabilities",
     version="1.0.0",
+    lifespan=_app_lifespan,
 )
+
+app.state.workspace_manager = WorkspaceManager()
+app.state.codebase_manager = CodebaseManager(workspace_manager=app.state.workspace_manager)
+app.state.background_index_task = None
 
 # ========= CORS =========
 CORS_ALLOW_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"]
@@ -707,7 +758,7 @@ from routes.cookbook_routes import setup_cookbook_routes
 app.include_router(setup_cookbook_routes())
 
 from routes.workspace_routes import setup_workspace_routes
-app.include_router(setup_workspace_routes())
+app.include_router(setup_workspace_routes(app.state.workspace_manager))
 
 # Hardware model fitting (cookbook "What Fits?" tab)
 from routes.hwfit_routes import setup_hwfit_routes
